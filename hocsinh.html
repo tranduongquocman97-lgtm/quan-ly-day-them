@@ -46,6 +46,10 @@
                 <h1 class="text-lg font-black text-slate-900" id="loginAppTitle">SigmaMath - Thầy Mẫn</h1>
                 <p class="text-xs text-slate-500 mt-1" id="loginAppSlogan">Cổng tra cứu chuyên cần, học phí & khảo thí trực tuyến</p>
             </div>
+            <div id="cloudSyncNotice" class="hidden text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-100 px-3 py-1.5 rounded-xl flex items-center justify-center space-x-1.5">
+                <span class="w-2 h-2 rounded-full bg-indigo-600 animate-ping"></span>
+                <span>Đang đồng bộ danh sách học sinh...</span>
+            </div>
             <form onsubmit="handleStudentLogin(event)" class="space-y-3.5 text-left text-xs">
                 <div>
                     <label class="block font-bold text-slate-700 mb-1">Tài khoản (Username / Mã HS / SĐT):</label>
@@ -60,7 +64,7 @@
                         </button>
                     </div>
                 </div>
-                <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3.5 rounded-xl shadow-lg shadow-indigo-600/25 transition text-xs flex items-center justify-center space-x-1.5 mt-2">
+                <button type="submit" id="btnSubmitLogin" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3.5 rounded-xl shadow-lg shadow-indigo-600/25 transition text-xs flex items-center justify-center space-x-1.5 mt-2">
                     <i data-lucide="log-in" class="w-4 h-4"></i>
                     <span>Đăng Nhập Cổng Học Sinh</span>
                 </button>
@@ -558,6 +562,8 @@
         let appData = { classes: [], students: [], attendance: [], payments: [], documents: [], exams: [], examResults: [], appConfig: [] };
         let currentStudent = null;
         let studentDeferredPrompt = null;
+        let isCloudLoading = false;
+        let pendingLoginAttempt = null;
 
         let activeExam = null;
         let examTimeLeft = 0;
@@ -568,6 +574,30 @@
         let currentQrUrl = "";
         let currentQrAmount = 0;
         let currentQrContent = "";
+
+        function safeJsonParse(str, fallback) {
+            if (!str) return fallback;
+            if (typeof str === 'object') return str;
+            try { return JSON.parse(str); } catch (e) { return fallback; }
+        }
+
+        // Bù số 0 ở đầu nếu SĐT/Mật khẩu từng bị Google Sheets cắt mất số 0
+        function fixLeadingZeroStr(val) {
+            const s = String(val === null || val === undefined ? '' : val).trim();
+            if (/^[35789]\d{8}$/.test(s)) return '0' + s;
+            return s;
+        }
+
+        // So khớp mật khẩu linh hoạt (chấp nhận cả bản có số 0 lẫn bản bị Sheets cắt mất số 0)
+        function isPasswordMatched(storedPass, inputPass) {
+            const pStored = String(storedPass || '').trim();
+            const pInput = String(inputPass || '').trim();
+            if (!pStored || !pInput) return false;
+            if (pStored === pInput) return true;
+            if (fixLeadingZeroStr(pStored) === fixLeadingZeroStr(pInput)) return true;
+            if (pInput.startsWith('0') && pInput.slice(1) === pStored) return true;
+            return false;
+        }
 
         function renderKaTeXSafe(elem) {
             if (!elem) return;
@@ -672,16 +702,22 @@
                 const s = (appData.students || []).find(x => x.id === impId || x.code === impId);
                 if (s) {
                     currentStudent = s;
-                    saveStudentSession(s.id);
+                    saveStudentSession(s);
                     document.getElementById('loginScreen').classList.add('hidden');
                     renderStudentPortal();
                 }
             }
         }
 
-        function saveStudentSession(studentId) {
-            localStorage.setItem(STUDENT_AUTH_KEY, JSON.stringify({ id: studentId }));
-            localStorage.setItem(ACTIVE_STUDENT_SESSION_KEY, studentId);
+        // Lưu cả id, code và username để tự phục hồi phiên nếu id thay đổi
+        function saveStudentSession(student) {
+            if (!student) return;
+            localStorage.setItem(STUDENT_AUTH_KEY, JSON.stringify({
+                id: student.id,
+                code: student.code,
+                username: student.username
+            }));
+            localStorage.setItem(ACTIVE_STUDENT_SESSION_KEY, student.id);
         }
 
         function loadFromStorage() {
@@ -692,44 +728,173 @@
 
         async function loadDataFromCloud() {
             if (!cloudApiUrl) return;
+            isCloudLoading = true;
+            document.getElementById('cloudSyncNotice')?.classList.remove('hidden');
+
             try {
                 const res = await fetch(cloudApiUrl);
                 const j = await res.json();
-                if (j.Classes) appData.classes = j.Classes.slice(1).map(r => ({ id: String(r[0]||''), name: String(r[1]||''), fee: parseFloat(r[2])||300000, schedules: JSON.parse(r[3]||'[]') }));
-                if (j.Students) appData.students = j.Students.slice(1).map(r => ({
-                    id: String(r[0]||''), classId: String(r[1]||''), code: String(r[2]||''), name: String(r[3]||''),
-                    phone: String(r[4]||''), joinDate: normalizeCloudDate(r[5]||'01-08-2026'),
-                    customFee: (r[6]!==''&&r[6]!==null)?parseFloat(r[6]):null, username: String(r[7]||''), password: String(r[8]||''),
-                    mustChangePassword: r[9]===true||r[9]==='true',
-                    transferInfo: (function(){ try { return r[10] ? JSON.parse(r[10]) : null; } catch(e){ return null; } })()
-                }));
-                if (j.Attendance) appData.attendance = j.Attendance.slice(1).map(r => ({ studentId: String(r[0]||''), classId: String(r[1]||''), date: normalizeCloudDate(r[2]||''), status: String(r[3]||''), note: String(r[4]||'') }));
-                if (j.Payments) appData.payments = j.Payments.slice(1).map(r => ({ id: String(r[0]||''), studentId: String(r[1]||''), classId: String(r[2]||''), cycleIndex: parseInt(r[3]), amount: parseFloat(r[4])||0, status: String(r[5]||''), method: String(r[6]||''), note: String(r[7]||''), date: normalizeCloudDate(r[8]||'') }));
-                if (j.Documents) appData.documents = j.Documents.slice(1).map(r => ({ id: String(r[0]||''), classId: String(r[1]||''), name: String(r[2]||''), category: String(r[3]||'Chuyên đề chung'), url: String(r[4]||'') }));
-                if (j.Exams) appData.exams = j.Exams.slice(1).map(r => ({ id: String(r[0]||''), title: String(r[1]||''), classId: String(r[2]||''), duration: parseInt(r[3])||45, questions: JSON.parse(r[5]||'[]'), status: String(r[7]||'OPEN') }));
-                if (j.ExamResults) appData.examResults = j.ExamResults.slice(1).map(r => ({ id: String(r[0]||''), examId: String(r[1]||''), studentId: String(r[2]||''), score: parseFloat(r[3]||0), details: (typeof r[4]==='string'?JSON.parse(r[4]||'{}'):(r[4]||{})), tabSwitchCount: parseInt(r[5]||0), submittedAt: String(r[6]||'') }));
-                
+
+                if (j.Classes) {
+                    appData.classes = j.Classes.slice(1).map(r => ({
+                        id: String(r[0]||'').trim(),
+                        name: String(r[1]||'').trim(),
+                        fee: parseFloat(r[2]) || 300000,
+                        schedules: safeJsonParse(r[3], [])
+                    }));
+                }
+
+                // Tạo bản đồ tra cứu nhanh studentId -> classId để vá điểm danh cũ bị trống classId
+                const studentClassLookup = {};
+
+                if (j.Students) {
+                    appData.students = j.Students.slice(1).map(r => {
+                        const sId = String(r[0]||'').trim();
+                        const cId = String(r[1]||'').trim();
+                        if (sId) studentClassLookup[sId] = cId;
+                        const cleanPhone = fixLeadingZeroStr(r[4]);
+                        const cleanPass = fixLeadingZeroStr(r[8]) || cleanPhone || '123456';
+                        return {
+                            id: sId,
+                            classId: cId,
+                            code: String(r[2]||'').trim(),
+                            name: String(r[3]||'').trim(),
+                            phone: cleanPhone,
+                            joinDate: normalizeCloudDate(r[5]||'01-08-2026'),
+                            customFee: (r[6]!=='' && r[6]!==null && r[6]!==undefined) ? parseFloat(r[6]) : null,
+                            username: String(r[7]||'').trim(),
+                            password: cleanPass,
+                            mustChangePassword: r[9]===true || String(r[9]).toLowerCase()==='true',
+                            transferInfo: safeJsonParse(r[10], null)
+                        };
+                    });
+                }
+
+                if (j.Attendance) {
+                    appData.attendance = j.Attendance.slice(1)
+                        .filter(r => r[0] && !/^s[1-9]$/.test(String(r[0]).trim()))
+                        .map(r => {
+                            const sId = String(r[0]||'').trim();
+                            let cId = String(r[1]||'').trim();
+                            // Tự động suy luận classId nếu bản ghi điểm danh cũ bị trống cột B
+                            if (!cId && studentClassLookup[sId]) {
+                                cId = studentClassLookup[sId];
+                            }
+                            return {
+                                studentId: sId,
+                                classId: cId,
+                                date: normalizeCloudDate(r[2]||''),
+                                status: String(r[3]||'').trim(),
+                                note: String(r[4]||'').trim()
+                            };
+                        });
+                }
+
+                if (j.Payments) {
+                    appData.payments = j.Payments.slice(1).map(r => ({
+                        id: String(r[0]||'').trim(),
+                        studentId: String(r[1]||'').trim(),
+                        classId: String(r[2]||'').trim(),
+                        cycleIndex: parseInt(r[3], 10) || 0,
+                        amount: parseFloat(r[4]) || 0,
+                        status: String(r[5]||'').trim(),
+                        method: String(r[6]||'').trim(),
+                        note: String(r[7]||'').trim(),
+                        date: normalizeCloudDate(r[8]||'')
+                    }));
+                }
+
+                if (j.Documents) {
+                    appData.documents = j.Documents.slice(1).map(r => ({
+                        id: String(r[0]||'').trim(),
+                        classId: String(r[1]||'').trim(),
+                        name: String(r[2]||'').trim(),
+                        category: String(r[3]||'Chuyên đề chung').trim(),
+                        url: String(r[4]||'').trim()
+                    }));
+                }
+
+                if (j.Exams) {
+                    appData.exams = j.Exams.slice(1).map(r => ({
+                        id: String(r[0]||'').trim(),
+                        title: String(r[1]||'').trim(),
+                        classId: String(r[2]||'').trim(),
+                        duration: parseInt(r[3], 10) || 45,
+                        questions: safeJsonParse(r[5], []),
+                        status: String(r[7]||'OPEN').trim()
+                    }));
+                }
+
+                if (j.ExamResults) {
+                    appData.examResults = j.ExamResults.slice(1).map(r => ({
+                        id: String(r[0]||'').trim(),
+                        examId: String(r[1]||'').trim(),
+                        studentId: String(r[2]||'').trim(),
+                        score: parseFloat(r[3]) || 0,
+                        details: safeJsonParse(r[4], {}),
+                        tabSwitchCount: parseInt(r[5], 10) || 0,
+                        submittedAt: String(r[6]||'').trim()
+                    }));
+                }
+
+                if (j.AppConfig) {
+                    appData.appConfig = j.AppConfig.slice(1).map(r => ({
+                        key: String(r[0]||'').trim(),
+                        value: String(r[1]||'').trim()
+                    }));
+                    applyCustomBranding();
+                }
+
                 saveToStorage();
                 checkUrlImpersonation();
 
-                if (currentStudent) {
-                    currentStudent = appData.students.find(s => s.id === currentStudent.id) || currentStudent;
+                // Nếu học sinh bấm đăng nhập trong lúc đang tải Cloud thì tự thử lại ngay
+                if (pendingLoginAttempt) {
+                    const { u, p } = pendingLoginAttempt;
+                    pendingLoginAttempt = null;
+                    executeLoginMatch(u, p, false);
+                } else if (currentStudent) {
+                    currentStudent = appData.students.find(s =>
+                        s.id === currentStudent.id ||
+                        (currentStudent.code && s.code === currentStudent.code)
+                    ) || currentStudent;
+                    saveStudentSession(currentStudent);
                     renderStudentPortal();
                 } else {
                     checkStudentSession();
                 }
-            } catch (err) {}
+            } catch (err) {
+                console.error("Lỗi đồng bộ Cloud:", err);
+            } finally {
+                isCloudLoading = false;
+                document.getElementById('cloudSyncNotice')?.classList.add('hidden');
+            }
+        }
+
+        function applyCustomBranding() {
+            const cfgs = appData.appConfig || [];
+            const getVal = (k, df) => { const f = cfgs.find(x => x.key === k); return f ? f.value : df; };
+            const title = getVal('student_app_name', 'SigmaMath - Thầy Mẫn');
+            const slogan = getVal('student_app_slogan', 'Cổng tra cứu chuyên cần, học phí & khảo thí trực tuyến');
+            const logo = getVal('student_app_logo', 'logo-student.png');
+            if (document.getElementById('loginAppTitle')) document.getElementById('loginAppTitle').innerText = title;
+            if (document.getElementById('loginAppSlogan')) document.getElementById('loginAppSlogan').innerText = slogan;
+            if (document.getElementById('loginAppLogo') && logo) document.getElementById('loginAppLogo').src = logo;
         }
 
         function checkStudentSession() {
             const savedSession = localStorage.getItem(STUDENT_AUTH_KEY) || localStorage.getItem(ACTIVE_STUDENT_SESSION_KEY);
             if (savedSession) {
                 try {
-                    let studentId = savedSession.startsWith('{') ? JSON.parse(savedSession).id : savedSession;
-                    const s = (appData.students || []).find(x => x.id === studentId);
+                    let parsed = savedSession.startsWith('{') ? JSON.parse(savedSession) : { id: savedSession };
+                    const s = (appData.students || []).find(x =>
+                        x.id === parsed.id ||
+                        (parsed.code && x.code === parsed.code) ||
+                        (parsed.username && x.username === parsed.username)
+                    );
                     if (s) {
                         currentStudent = s;
-                        saveStudentSession(s.id);
+                        saveStudentSession(s);
                         document.getElementById('loginScreen').classList.add('hidden');
                         if (currentStudent.mustChangePassword) document.getElementById('modalForceChangePassword').classList.remove('hidden');
                         renderStudentPortal();
@@ -752,23 +917,41 @@
             e.preventDefault();
             const u = document.getElementById('loginUsername').value.trim().toLowerCase();
             const p = document.getElementById('loginPassword').value.trim();
-            const err = document.getElementById('loginErrorText');
+            executeLoginMatch(u, p, true);
+        }
 
-            const s = (appData.students || []).find(x => 
-                (x.username && x.username.toLowerCase() === u) || 
+        function executeLoginMatch(u, p, allowWaitCloud) {
+            const err = document.getElementById('loginErrorText');
+            const uNormalized = fixLeadingZeroStr(u);
+
+            // Tìm tất cả học sinh khớp tài khoản (phòng trường hợp trùng tên cùng lớp)
+            const candidates = (appData.students || []).filter(x =>
+                (x.username && x.username.toLowerCase() === u) ||
                 (x.code && x.code.toLowerCase() === u) ||
-                (x.phone && x.phone.trim() === u)
+                (x.phone && (x.phone.trim() === u || fixLeadingZeroStr(x.phone) === uNormalized))
             );
 
-            if (s && String(s.password).trim() === p) {
-                currentStudent = s;
-                saveStudentSession(s.id);
+            const matchedStudent = candidates.find(x => isPasswordMatched(x.password, p));
+
+            if (matchedStudent) {
+                currentStudent = matchedStudent;
+                saveStudentSession(matchedStudent);
                 document.getElementById('loginScreen').classList.add('hidden');
                 err.classList.add('hidden');
-                if (currentStudent.mustChangePassword) document.getElementById('modalForceChangePassword').classList.remove('hidden');
+                if (currentStudent.mustChangePassword) {
+                    document.getElementById('modalForceChangePassword').classList.remove('hidden');
+                }
                 renderStudentPortal();
+            } else if (allowWaitCloud && (isCloudLoading || (appData.students || []).length === 0)) {
+                // Nếu dữ liệu đang tải từ Google Sheets, tự động đăng nhập ngay sau khi tải xong
+                pendingLoginAttempt = { u, p };
+                err.innerText = "Đang kiểm tra dữ liệu từ hệ thống, em vui lòng đợi 1 giây...";
+                err.classList.remove('hidden');
+                if (!isCloudLoading && cloudApiUrl) loadDataFromCloud();
             } else {
-                err.innerText = "Tài khoản hoặc mật khẩu không chính xác!";
+                err.innerText = candidates.length > 0
+                    ? "Mật khẩu chưa đúng! Nếu dùng SĐT, em thử nhập đủ 10 số (có số 0 đầu) hoặc 123456."
+                    : "Không tìm thấy tài khoản! Em hãy nhập đúng Mã HS, SĐT hoặc Username.";
                 err.classList.remove('hidden');
             }
         }
@@ -814,7 +997,7 @@
             const newPass = document.getElementById('setNewPass').value.trim();
             const confirmPass = document.getElementById('setConfirmPass').value.trim();
 
-            if (String(currentStudent.password).trim() !== oldPass) { alert("Mật khẩu hiện tại không đúng!"); return; }
+            if (!isPasswordMatched(currentStudent.password, oldPass)) { alert("Mật khẩu hiện tại không đúng!"); return; }
             if (newPass !== confirmPass) { alert("Xác nhận mật khẩu mới không khớp!"); return; }
             if (newPass === oldPass) { alert("Mật khẩu mới không được trùng với mật khẩu cũ!"); return; }
 
@@ -863,18 +1046,24 @@
             if (window.lucide) lucide.createIcons();
         }
 
+        // Lấy toàn bộ ngày học của lớp (bao gồm cả điểm danh cũ được suy luận classId từ studentId)
         function getClassSessionDates(classId) {
+            const classStudentIds = new Set(
+                (appData.students || [])
+                    .filter(s => String(s.classId) === String(classId))
+                    .map(s => String(s.id))
+            );
             const dates = [...new Set(
                 (appData.attendance || [])
-                    .filter(a => String(a.classId) === String(classId))
+                    .filter(a => String(a.classId) === String(classId) || (!a.classId && classStudentIds.has(String(a.studentId))))
                     .map(a => normalizeCloudDate(a.date))
             )];
-            return dates.sort((a, b) => compareDateDDMMYYYY(a, b));
+            return dates.filter(Boolean).sort((a, b) => compareDateDDMMYYYY(a, b));
         }
 
         function renderStudentPortal() {
             if (!currentStudent) return;
-            const targetClass = (appData.classes || []).find(c => c.id === currentStudent.classId);
+            const targetClass = (appData.classes || []).find(c => String(c.id) === String(currentStudent.classId));
             const className = targetClass ? targetClass.name : 'Chưa phân lớp';
 
             document.getElementById('sideStudentName').innerText = currentStudent.name;
@@ -958,7 +1147,6 @@
             if (window.lucide) lucide.createIcons();
         }
 
-        // THUẬT TOÁN HỌC PHÍ ĐA KỲ ĐỒNG BỘ 100% VỚI JS/TUITION.JS
         function renderTuitionAndQR(targetClass, className, allDates, activeCycleIndex) {
             const effFee = (currentStudent.customFee !== null && currentStudent.customFee !== undefined) 
                            ? parseFloat(currentStudent.customFee) 
@@ -974,14 +1162,14 @@
 
             for (let i = 0; i < totalDisplayCycles; i++) {
                 const cyclePayments = (appData.payments || []).filter(x => 
-                    x.studentId === currentStudent.id && 
-                    x.classId === currentStudent.classId && 
+                    String(x.studentId) === String(currentStudent.id) && 
+                    String(x.classId) === String(currentStudent.classId) && 
                     x.cycleIndex === i && 
                     x.status === 'PAID'
                 );
                 const paidAmount = cyclePayments.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
                 const isExempt = (effFee === 0) || (appData.payments || []).some(p => 
-                    p.studentId === currentStudent.id && p.classId === currentStudent.classId && p.cycleIndex === i && p.status === 'EXEMPT'
+                    String(p.studentId) === String(currentStudent.id) && String(p.classId) === String(currentStudent.classId) && p.cycleIndex === i && p.status === 'EXEMPT'
                 );
                 const payDateText = cyclePayments.length > 0 && cyclePayments[0].date ? formatDateVN(cyclePayments[0].date) : '---';
                 let noteText = cyclePayments.map(p => p.note).filter(Boolean).join('; ') || (cyclePayments[0] ? cyclePayments[0].method : '');
@@ -1211,7 +1399,7 @@
             studentExams.forEach(r => {
                 const ex = (appData.exams || []).find(e => e.id === r.examId);
                 if (!ex || !ex.questions) return;
-                const details = (typeof r.details === 'string') ? JSON.parse(r.details) : (r.details || {});
+                const details = safeJsonParse(r.details, {});
 
                 ex.questions.forEach((q, idx) => {
                     const userAns = details[q.id] !== undefined ? details[q.id] : details[idx];
@@ -1257,7 +1445,7 @@
         }
 
         function renderDocumentsTab() {
-            const allDocs = (appData.documents || []).filter(d => d.classId === currentStudent.classId);
+            const allDocs = (appData.documents || []).filter(d => String(d.classId) === String(currentStudent.classId));
             const container = document.getElementById('studentDocumentsContainer');
             if (allDocs.length === 0) {
                 container.innerHTML = `<div class="p-6 text-center text-slate-400 text-xs italic">Chưa có tài liệu nào cho lớp này.</div>`;
@@ -1289,7 +1477,7 @@
         }
 
         function renderExamsTab() {
-            const exams = (appData.exams || []).filter(e => e.classId === currentStudent.classId);
+            const exams = (appData.exams || []).filter(e => String(e.classId) === String(currentStudent.classId));
             const container = document.getElementById('studentExamsListContainer');
 
             if (exams.length === 0) {
@@ -1298,7 +1486,7 @@
             }
 
             container.innerHTML = exams.map(e => {
-                const result = (appData.examResults || []).find(r => r.examId === e.id && r.studentId === currentStudent.id);
+                const result = (appData.examResults || []).find(r => String(r.examId) === String(e.id) && String(r.studentId) === String(currentStudent.id));
                 const isClosed = e.status === 'CLOSED';
                 return `
                     <div class="p-4 bg-slate-50 border rounded-2xl space-y-3 flex flex-col justify-between">
@@ -1349,7 +1537,7 @@
         }
 
         function startTakingExam(examId) {
-            const ex = (appData.exams || []).find(e => e.id === examId);
+            const ex = (appData.exams || []).find(e => String(e.id) === String(examId));
             if (!ex || ex.status === 'CLOSED') { alert("Đề thi này hiện đang khóa!"); return; }
 
             activeExam = ex;
@@ -1528,14 +1716,14 @@
         }
 
         function openReviewExamResult(examId) {
-            const ex = (appData.exams || []).find(e => e.id === examId);
-            const res = (appData.examResults || []).find(r => r.examId === examId && r.studentId === currentStudent.id);
+            const ex = (appData.exams || []).find(e => String(e.id) === String(examId));
+            const res = (appData.examResults || []).find(r => String(r.examId) === String(examId) && String(r.studentId) === String(currentStudent.id));
             if (!ex || !res) return;
 
             document.getElementById('reviewExamTitle').innerText = ex.title;
             document.getElementById('reviewExamScoreBadge').innerText = `Điểm đạt được: ${res.score.toFixed(1)} đ (Rời màn hình: ${res.tabSwitchCount} lần)`;
 
-            const userAnswers = (typeof res.details === 'string') ? JSON.parse(res.details) : (res.details || {});
+            const userAnswers = safeJsonParse(res.details, {});
             const area = document.getElementById('reviewExamContentArea');
 
             area.innerHTML = (ex.questions || []).map((q, idx) => {

@@ -203,14 +203,28 @@ function handleChangeAdminPin(e) {
     checkAdminSession();
 }
 
-function generateUsername(fullName, className) {
+function generateUsername(fullName, className, excludeStudentId = null) {
     if(!fullName) return '';
     let str = fullName.toLowerCase();
     str = str.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     str = str.replace(/[đĐ]/g, 'd');
     str = str.replace(/[^a-z0-9]/g, '');
     const cName = (className || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    return `${str}.${cName}`;
+    const baseUser = cName ? `${str}.${cName}` : str;
+
+    const existing = new Set(
+        (appData.students || [])
+            .filter(s => s.id !== excludeStudentId && s.username)
+            .map(s => String(s.username).trim().toLowerCase())
+    );
+
+    let candidate = baseUser;
+    let counter = 2;
+    while (existing.has(candidate)) {
+        candidate = cName ? `${str}${counter}.${cName}` : `${str}${counter}`;
+        counter++;
+    }
+    return candidate;
 }
 
 function previewGeneratedUsername() {

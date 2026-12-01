@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'v2026.11.26.stable_1';
+const CACHE_VERSION = 'v2026.11.26.stable_2';
 const CACHE_NAME = `sigmath-cache-${CACHE_VERSION}`;
 
 const ASSETS_TO_CACHE = [
